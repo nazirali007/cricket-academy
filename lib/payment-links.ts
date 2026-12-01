@@ -105,11 +105,14 @@ async function sendPart(
     }).catch(async (error) => {
       // A link with this reference may already exist from a run that stopped.
       const found = await findPaymentLink(referenceId).catch(() => null);
-      if (found && found.status === "created") return found;
+      if (found && reusable(found.status)) return found;
       throw error;
     });
     const sent = await markLinkSent(claim.id, link.id, link.short_url);
-    if (sent) {
+    if (link.status === "paid") {
+      // The customer already paid it (from the SMS) before it was recorded.
+      await recordLinkPayment(link.id);
+    } else if (sent) {
       notify(() => sendPaymentLinkEmail(booking, line, sent, paid, times.start), booking.id);
     }
     return true;
@@ -119,37 +122,53 @@ async function sendPart(
   }
 }
 
+// A link that exists at Razorpay and still counts: unpaid, or already paid.
+const reusable = (status: string) => status === "created" || status === "paid";
+
 async function recoverClaim(booking: BookingRecord, claim: SlotPayment) {
   const link = await findPaymentLink(referenceFor(booking, claim));
-  if (link && link.status === "created") await markLinkSent(claim.id, link.id, link.short_url);
-  else await dropClaim(claim.id);
+  if (link && reusable(link.status)) {
+    await markLinkSent(claim.id, link.id, link.short_url);
+    if (link.status === "paid") await recordLinkPayment(link.id);
+  } else {
+    await dropClaim(claim.id);
+  }
 }
+
+// Payment links this site makes have references like CCS-00042-2026-12-08-…
+// (links the academy makes by hand in Razorpay don't).
+export const isSiteLinkReference = (reference: unknown) =>
+  typeof reference === "string" && /^CCS-\d{5,}-\d{4}-\d{2}-\d{2}-/.test(reference);
 
 // A payment link was paid: from Razorpay's webhook, or the customer coming
 // back to their booking page. Razorpay is asked directly, so it is safe to
 // call any number of times and with any link ID.
+// Returns false when the link isn't recorded here yet (Razorpay reported the
+// payment a moment before this site saved the link), so the caller can retry.
 export async function recordLinkPayment(linkId: string) {
   const row = await getSlotPaymentByLink(linkId);
-  if (!row || row.status === "paid" || row.status === "refunded") return;
+  if (!row) return false;
+  if (row.status === "paid" || row.status === "refunded") return true;
 
   const paid = await settleLink(row, await fetchPaymentLink(linkId));
-  if (!paid?.paymentId) return;
+  if (!paid?.paymentId) return true;
   const booking = await getBookingById(paid.bookingId);
-  if (!booking) return;
+  if (!booking) return true;
 
   // The academy cancelled the booking while this link was open.
   if (booking.status !== "confirmed") {
     const refundId = await refundRemainder(paid.paymentId, `Booking ${booking.id} was cancelled`);
     await markSlotPaymentRefunded(paid.id, refundId);
-    return;
+    return true;
   }
 
   const entry = ledger(booking, await listSlotPayments([booking.id])).find(
     (e) => e.line.date === paid.date && e.line.slotId === paid.slotId,
   );
-  if (!entry) return;
+  if (!entry) return true;
   notify(() => sendPartReceipt(booking, entry.line, paid, entry.paid - paid.amount), booking.id);
   notify(() => sendPartAlert(booking, entry.line, paid, entry.balance), booking.id);
+  return true;
 }
 
 // The admin collected a slot's balance at the ground. Any open link for it is

@@ -103,7 +103,17 @@ const schema = `
   CREATE INDEX IF NOT EXISTS admin_login_failures_ip
     ON admin_login_failures (ip, failed_at);
   ALTER TABLE admin_login_failures ENABLE ROW LEVEL SECURITY;
+
+  -- Finding holds that have run out, which every new booking does first.
+  CREATE INDEX IF NOT EXISTS ground_bookings_pending
+    ON ground_bookings (expires_at) WHERE status = 'pending';
 `;
+
+// Bump this whenever the schema above changes. Each server checks it once
+// when it starts and only runs the schema if the database is behind, so a
+// cold start costs one quick query instead of a run of table changes (some
+// of which briefly lock whole tables).
+const SCHEMA_VERSION = 2;
 
 let pool: Pool | undefined;
 let ready: Promise<unknown> | undefined;
@@ -146,13 +156,52 @@ export async function database() {
     });
     pool.on("error", (error) => console.error("Database connection dropped", error));
   }
-  // Creates the tables the first time the site connects.
-  ready ??= pool.query(schema).catch((error) => {
+  // Creates or updates the tables the first time the site connects.
+  ready ??= migrate(pool).catch((error) => {
     ready = undefined;
     throw error;
   });
   await ready;
   return pool;
+}
+
+async function migrate(db: Pool) {
+  // 0 on a brand new database, before the version table exists. Checked
+  // without an error, since a failed query would end the transaction below.
+  const current = async (client: Pool | PoolClient) => {
+    const { rows } = await client.query<{ present: boolean }>(
+      "SELECT to_regclass('app_schema') IS NOT NULL AS present",
+    );
+    if (!rows[0].present) return 0;
+    const { rows: version } = await client.query<{ version: number }>(
+      "SELECT version FROM app_schema LIMIT 1",
+    );
+    return version[0]?.version ?? 0;
+  };
+  if ((await current(db)) >= SCHEMA_VERSION) return;
+
+  // Several servers can start at once. The lock lets one of them update the
+  // tables while the others wait, instead of all running the same changes
+  // together (which Postgres can refuse with a duplicate-name error).
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(724100)");
+    if ((await current(client)) < SCHEMA_VERSION) {
+      await client.query(schema);
+      await client.query(`
+        CREATE TABLE IF NOT EXISTS app_schema (version INTEGER NOT NULL);
+        ALTER TABLE app_schema ENABLE ROW LEVEL SECURITY;
+        DELETE FROM app_schema;`);
+      await client.query("INSERT INTO app_schema (version) VALUES ($1)", [SCHEMA_VERSION]);
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 export async function transaction<T>(work: (client: PoolClient) => Promise<T>) {
@@ -568,9 +617,9 @@ export async function bookingsWithSlotsSoon(today: string) {
   const db = await database();
   const { rows } = await db.query<BookingRecord>(
     `SELECT ${columns} FROM ground_bookings
-     WHERE status = 'confirmed' AND EXISTS (
-       SELECT 1 FROM jsonb_array_elements(lines) AS l
-       WHERE (l->>'date')::date BETWEEN $1::date AND $1::date + 2)`,
+     WHERE status = 'confirmed' AND id IN (
+       SELECT booking_id FROM slot_locks
+       WHERE match_date BETWEEN $1::date AND $1::date + 2)`,
     [today],
   );
   return rows;
@@ -764,9 +813,8 @@ export async function getBookingStats(today: string): Promise<BookingStats> {
      )
      SELECT
        COUNT(*) FILTER (WHERE status = 'confirmed') AS "paidBookings",
-       COUNT(*) FILTER (WHERE status = 'confirmed' AND EXISTS (
-         SELECT 1 FROM jsonb_array_elements(lines) AS l
-         WHERE (l->>'date')::date = $1::date
+       COUNT(*) FILTER (WHERE status = 'confirmed' AND id IN (
+         SELECT booking_id FROM slot_locks WHERE match_date = $1::date
        )) AS "matchesToday",
        COUNT(*) FILTER (WHERE status = 'confirmed'
          AND ${indiaDay("created_at")} = $1::date) AS "bookedToday",

@@ -18,6 +18,7 @@ import {
   CHECKOUT_TIMEOUT_SECONDS,
   checkSlot,
   formatDate,
+  findSlot,
   formatRupees,
   isValidEmail,
   MAX_BALLS,
@@ -152,10 +153,38 @@ function loadCheckout() {
   return checkoutScript;
 }
 
+// A saved basket can be from an older version of the page, or edited by
+// hand, so only well-formed slots are kept.
+const isCartItem = (value: unknown): value is CartItem => {
+  if (!value || typeof value !== "object") return false;
+  const { date, slotId, balls, umpires } = value as Record<string, unknown>;
+  return (
+    typeof date === "string" &&
+    typeof slotId === "string" &&
+    Boolean(findSlot(date, slotId)) &&
+    typeof balls === "number" &&
+    Number.isInteger(balls) &&
+    balls >= 0 &&
+    balls <= MAX_BALLS &&
+    typeof umpires === "boolean"
+  );
+};
+
 function readCart(): CartItem[] {
   try {
-    const saved = JSON.parse(sessionStorage.getItem(CART_STORAGE_KEY) ?? "[]");
-    return Array.isArray(saved) ? saved : [];
+    const saved: unknown = JSON.parse(sessionStorage.getItem(CART_STORAGE_KEY) ?? "[]");
+    if (!Array.isArray(saved)) return [];
+    const seen = new Set<string>();
+    return saved
+      .filter(isCartItem)
+      .filter((item) => {
+        const key = slotKey(item.date, item.slotId);
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      .slice(0, MAX_SLOTS_PER_BOOKING)
+      .map(({ date, slotId, balls, umpires }) => ({ date, slotId, balls, umpires }));
   } catch {
     return [];
   }
@@ -271,6 +300,7 @@ export function BookingApp() {
   const settled = useRef(false);
   const panelRef = useRef<HTMLDivElement>(null);
   const slotsRef = useRef<HTMLHeadingElement>(null);
+  const loadSeq = useRef(0);
 
   const goTo = useCallback((next: Phase) => {
     phaseRef.current = next;
@@ -284,10 +314,14 @@ export function BookingApp() {
   // Keeps the chart current while the page is open, and drops any slot in the
   // basket that someone else has booked or that has started.
   const load = useCallback(async () => {
+    // Two loads can overlap (the timer and coming back to the tab). Only the
+    // newest one is used, so an old answer never undoes a newer one.
+    const request = ++loadSeq.current;
     try {
       const response = await fetch("/api/slots", { cache: "no-store" });
       if (!response.ok) throw new Error(String(response.status));
       const next: Availability = await response.json();
+      if (request !== loadSeq.current) return;
       setData(next);
       setClock(Date.now());
       setLoadFailed(false);
@@ -320,13 +354,17 @@ export function BookingApp() {
         }
       }
     } catch {
-      setLoadFailed(true);
+      if (request === loadSeq.current) setLoadFailed(true);
     }
   }, []);
 
   useEffect(() => {
     const first = setTimeout(load, 0);
-    const timer = setInterval(load, REFRESH_EVERY_MS);
+    // No need to ask while the tab is in the background; it refreshes as
+    // soon as the visitor comes back.
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible") load();
+    }, REFRESH_EVERY_MS);
     const onVisible = () => {
       if (document.visibilityState === "visible") load();
     };

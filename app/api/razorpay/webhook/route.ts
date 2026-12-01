@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { recordLinkPayment } from "@/lib/payment-links";
+import { isSiteLinkReference, recordLinkPayment } from "@/lib/payment-links";
 import { settlePayment, syncRefund } from "@/lib/payments";
 import {
   ORDER_ID,
@@ -15,7 +15,7 @@ type WebhookEvent = {
   payload?: {
     payment?: { entity?: { id?: string; order_id?: string } };
     refund?: { entity?: Partial<RazorpayRefund> };
-    payment_link?: { entity?: { id?: string } };
+    payment_link?: { entity?: { id?: string; reference_id?: string } };
   };
 };
 
@@ -42,7 +42,14 @@ export async function POST(request: Request) {
     const refund = event.payload?.refund?.entity;
     const link = event.payload?.payment_link?.entity;
     if (event.event === "payment_link.paid") {
-      if (link?.id && PAYMENT_LINK_ID.test(link.id)) await recordLinkPayment(link.id);
+      if (link?.id && PAYMENT_LINK_ID.test(link.id)) {
+        const recorded = await recordLinkPayment(link.id);
+        // One of ours that isn't saved yet: Razorpay retries, by which time
+        // the payment link run has saved it.
+        if (!recorded && isSiteLinkReference(link.reference_id)) {
+          return NextResponse.json({ error: "Retry later" }, { status: 503 });
+        }
+      }
     } else if (
       (event.event === "payment.captured" ||
         event.event === "payment.authorized" ||
