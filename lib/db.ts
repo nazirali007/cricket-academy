@@ -1,3 +1,4 @@
+import "server-only";
 import { Pool, type PoolClient } from "pg";
 import { HOLD_MINUTES, type PricedLine } from "./booking";
 
@@ -672,6 +673,19 @@ export const markSlotPaymentCancelled = (id: number) =>
     `UPDATE slot_payments SET status = 'cancelled'
      WHERE id = $1 AND status = 'sent' RETURNING ${paymentColumns}`,
     [id],
+  );
+
+export const getSlotPaymentByPaymentId = (paymentId: string) =>
+  onePayment(`SELECT ${paymentColumns} FROM slot_payments WHERE payment_id = $1`, [paymentId]);
+
+// Razorpay reported that a refund of this part failed, so it counts as paid
+// again and the admin's "Retry refund" sends it back once more.
+export const reopenSlotRefund = (id: number, refundId: string) =>
+  onePayment(
+    `UPDATE slot_payments SET status = 'paid', refund_id = NULL
+     WHERE id = $1 AND status = 'refunded' AND refund_id = $2
+     RETURNING ${paymentColumns}`,
+    [id, refundId],
   );
 
 export const markSlotPaymentRefunded = (id: number, refundId: string) =>

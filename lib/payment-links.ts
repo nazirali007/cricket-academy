@@ -1,3 +1,4 @@
+import "server-only";
 import { bookingReference, formatDate, indiaNow } from "./booking";
 import {
   bookingsWithSlotsSoon,

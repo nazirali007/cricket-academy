@@ -1,3 +1,4 @@
+import "server-only";
 import nodemailer from "nodemailer";
 import { bookingReference, formatDate, formatRupees, type PricedLine } from "@/lib/booking";
 import type { BookingRecord, SlotPayment } from "@/lib/db";

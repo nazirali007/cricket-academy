@@ -1,3 +1,4 @@
+import "server-only";
 import { createHmac, timingSafeEqual } from "node:crypto";
 
 // RAZORPAY_API_BASE is only for automated tests against a fake server.
@@ -6,6 +7,21 @@ const apiBase = () =>
 
 export const isPaymentConfigured = () =>
   Boolean(process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET);
+
+// Settings the payment system can't work properly without. Names only,
+// never values, so this is safe to show in admin.
+export function missingPaymentSettings() {
+  const missing: string[] = [];
+  const keyId = process.env.RAZORPAY_KEY_ID ?? "";
+  if (!/^rzp_(live|test)_\w+$/.test(keyId)) missing.push("RAZORPAY_KEY_ID");
+  if (!process.env.RAZORPAY_KEY_SECRET) missing.push("RAZORPAY_KEY_SECRET");
+  // Without it every webhook is refused: bookings only confirm while the
+  // customer's page stays open, and paid links and refunds aren't recorded.
+  if (!process.env.RAZORPAY_WEBHOOK_SECRET) missing.push("RAZORPAY_WEBHOOK_SECRET");
+  // Without it the scheduler can't send the 24-hour and 8-hour payment links.
+  if (!process.env.CRON_SECRET) missing.push("CRON_SECRET");
+  return missing;
+}
 
 export const publicKeyId = () => process.env.RAZORPAY_KEY_ID ?? "";
 

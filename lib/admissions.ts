@@ -1,3 +1,4 @@
+import "server-only";
 import type { AdmissionStatus } from "./admission-status";
 import { database, indiaDay, likePattern, type DateRange } from "./db";
 

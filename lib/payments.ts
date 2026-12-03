@@ -1,10 +1,13 @@
+import "server-only";
 import { after } from "next/server";
 import {
   claimRefund,
   finalizePayment,
   getBookingByOrderId,
   getBookingByPaymentId,
+  getBookingById,
   getBookingByToken,
+  getSlotPaymentByPaymentId,
   listSlotPayments,
   markInvoiceSent,
   markRefundedOutsideSite,
@@ -14,6 +17,7 @@ import {
   recordRefund,
   releaseHold,
   reopenRefund,
+  reopenSlotRefund,
   type BookingRecord,
   type SlotPayment,
 } from "./db";
@@ -167,7 +171,7 @@ async function refundDuplicate(payment: RazorpayPayment, booking: BookingRecord)
 // with refunds, including ones made by hand from the Razorpay dashboard.
 export async function syncRefund(refund: RazorpayRefund, event: "processed" | "failed") {
   const booking = await getBookingByPaymentId(refund.payment_id);
-  if (!booking) return;
+  if (!booking) return syncPartRefund(refund, event);
 
   if (event === "failed") {
     if (booking.status === "refunded" && booking.refundId === refund.id) {
@@ -185,6 +189,31 @@ export async function syncRefund(refund: RazorpayRefund, event: "processed" | "f
   if (!closed) return;
   notify(() => sendRefundAlert(closed, { online: payment.amount / 100, cash: 0 }), closed.id);
   notify(() => sendCustomerRefundNotice(closed, payment.amount / 100), closed.id);
+}
+
+// The same for a refund of a later part, paid through a payment link.
+async function syncPartRefund(refund: RazorpayRefund, event: "processed" | "failed") {
+  const part = await getSlotPaymentByPaymentId(refund.payment_id);
+  if (!part) return;
+
+  if (event === "failed") {
+    // The money didn't go back. The part counts as paid again, and a booking
+    // the site had refunded is flagged so the admin can retry.
+    if (!(await reopenSlotRefund(part.id, refund.id))) return;
+    const booking = await getBookingById(part.bookingId);
+    if (booking?.status === "refunded") {
+      const failed = await recordRefund(booking.id, "refund_failed", booking.refundId);
+      notify(() => sendRefundAlert(failed, { online: part.amount, cash: 0 }), failed.id);
+    }
+    return;
+  }
+
+  // Refunded in full, for example by hand from the Razorpay dashboard: it no
+  // longer counts as paid, so admin shows that amount as due again.
+  const payment = await fetchPayment(refund.payment_id);
+  if (payment.amount_refunded < payment.amount || part.status !== "paid") return;
+  await markSlotPaymentRefunded(part.id, refund.id);
+  console.warn(`Part ${part.id} of booking ${part.bookingId} was refunded from Razorpay`);
 }
 
 // Turns a Razorpay payment into a confirmed booking, or refunds it if the

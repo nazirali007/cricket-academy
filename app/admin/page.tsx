@@ -6,7 +6,7 @@ import { admissionStatuses, getAdmissionStats, searchAdmissions } from "@/lib/ad
 import { bookingReference, formatDate, formatRupees, indiaNow } from "@/lib/booking";
 import { getBookingStats, searchBookings } from "@/lib/db";
 import { missingEmailSettings } from "@/lib/email";
-import { isTestMode } from "@/lib/razorpay";
+import { isTestMode, missingPaymentSettings } from "@/lib/razorpay";
 import { EmailStatus } from "./_components/email-status";
 import { AdminGate } from "./_components/gate";
 import { PageTitle, StatCard } from "./_components/ui";
@@ -34,6 +34,19 @@ async function Overview() {
           money is collected. Before going live, put your live keys
           (rzp_live_…) in the hosting settings.
         </p>
+      )}
+
+      {missingPaymentSettings().length > 0 && (
+        <div role="alert" className="mt-6 border-l-4 border-red-700 bg-red-50 p-4 text-sm text-red-900">
+          <p className="font-bold">Payments are not fully set up.</p>
+          <p className="mt-2">
+            Missing on the server: <strong>{missingPaymentSettings().join(", ")}</strong>.
+            Without the webhook secret, bookings only confirm if the customer keeps the
+            page open, and paid links and refunds aren&apos;t recorded. Without
+            CRON_SECRET, the 24-hour and 8-hour payment links are never sent. Add them in
+            Vercel → Settings → Environment Variables, then redeploy.
+          </p>
+        </div>
       )}
 
       <EmailStatus missing={missingEmailSettings()} />

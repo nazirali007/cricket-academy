@@ -10,6 +10,8 @@ import {
   type RazorpayRefund,
 } from "@/lib/razorpay";
 
+const MAX_BODY_BYTES = 512 * 1024;
+
 type WebhookEvent = {
   event?: string;
   payload?: {
@@ -24,7 +26,15 @@ type WebhookEvent = {
 // payment links are recorded the moment they're paid, and refunds (including
 // ones made from the Razorpay dashboard) show up in admin.
 export async function POST(request: Request) {
+  // Razorpay's events are a few kilobytes. Anything far bigger isn't from
+  // Razorpay, so it's turned away before any work is done on it.
+  if (Number(request.headers.get("content-length") ?? 0) > MAX_BODY_BYTES) {
+    return NextResponse.json({ error: "Too large" }, { status: 413 });
+  }
   const body = await request.text();
+  if (body.length > MAX_BODY_BYTES) {
+    return NextResponse.json({ error: "Too large" }, { status: 413 });
+  }
   const signature = request.headers.get("x-razorpay-signature") ?? "";
   if (!verifyWebhookSignature(body, signature)) {
     return NextResponse.json({ error: "Invalid signature" }, { status: 400 });
